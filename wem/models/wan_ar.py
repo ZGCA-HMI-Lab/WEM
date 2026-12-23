@@ -1,4 +1,4 @@
-"""WanAR DiT with attention-level routing between world / ego branches.
+"""WanAR DiT with Gather/Scatter token routing between world / ego branches.
 
 Architecture:
 
@@ -9,17 +9,14 @@ Architecture:
        those enc taps, conditioned on the ego_state tokens via
        cross-attention (zero-initialised so at step 0 the mask head is a pure
        enc-feature DPT).
-    3. The predicted mask is thresholded into a hard 0/1 partition. Each of
-       two decoder stacks (``world_dec_blocks`` / ``ego_dec_blocks``) runs
-       only over its partition: ``key_bias`` (``-inf`` outside the branch's
-       region) restricts self-attention to same-partition keys, and
-       ``query_mask`` zero-gates the residual updates on out-of-partition
-       tokens. Optional spatial / temporal dilation (``routing_dilation``,
-       ``routing_temporal_dilation``) softens the partition boundary by
-       dilating each region; both the key set and the query set of each
-       branch use the dilated region, but fusion still uses the un-dilated
-       hard mask so every output token comes from exactly one branch. RoPE,
-       causal mask, chunk structure, and batch shape are unchanged.
+    3. The predicted mask is thresholded into a hard 0/1 partition with
+       optional spatial / temporal neighbor expansion (``routing_dilation``,
+       ``routing_temporal_dilation``). Each decoder stack
+       (``world_dec_blocks`` / ``ego_dec_blocks``) gathers only its routed
+       subset of tokens (padded to per-batch max routed length, with 3D RoPE,
+       causal chunk mask, and text context aligned via original token indices),
+       processes them conditioned only on its own role state, and scatters the
+       updated tokens back to their original spatiotemporal positions.
     4. Per-token hard fusion with the un-dilated partition:
        ``x = m · x_world + (1 - m) · x_ego`` (m in {0, 1}).
 """
@@ -33,6 +30,63 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from torch.nn.attention.flex_attention import (
+        BlockMask as _FlexBlockMask,
+        create_block_mask as _create_flex_block_mask,
+        flex_attention as _flex_attention_fn,
+    )
+    _HAS_FLEX_ATTENTION = True
+except Exception:  # pragma: no cover - older torch
+    _FlexBlockMask = None
+    _create_flex_block_mask = None
+    _flex_attention_fn = None
+    _HAS_FLEX_ATTENTION = False
+
+_COMPILED_FLEX_ATTENTION = None
+
+
+def _run_flex_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_mask: Any) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return _flex_attention_fn(q, k, v, block_mask=block_mask)
+    global _COMPILED_FLEX_ATTENTION
+    if _COMPILED_FLEX_ATTENTION is None:
+        _COMPILED_FLEX_ATTENTION = torch.compile(_flex_attention_fn)
+    return _COMPILED_FLEX_ATTENTION(q, k, v, block_mask=block_mask)
+
+
+def build_causal_block_mask(
+    num_sink_frames: int,
+    num_cond_frames: int,
+    num_chunk_frames: int,
+    num_chunks: int,
+    h_patches: int,
+    w_patches: int,
+    device: torch.device,
+) -> Any:
+    """Build a FlexAttention BlockMask equivalent to ``build_causal_mask``."""
+    tokens_per_frame = h_patches * w_patches
+    tokens_sink = num_sink_frames * tokens_per_frame
+    tokens_cond = num_cond_frames * tokens_per_frame
+    tokens_chunk = num_chunk_frames * tokens_per_frame
+    cond_end = tokens_sink + tokens_cond
+    total = cond_end + tokens_chunk * num_chunks
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        q_is_sink = q_idx < tokens_sink
+        q_is_cond = (q_idx >= tokens_sink) & (q_idx < cond_end)
+        q_is_chunk = q_idx >= cond_end
+        allow_sink = q_is_sink & (kv_idx < tokens_sink)
+        allow_cond = q_is_cond & (kv_idx >= tokens_sink) & (kv_idx < cond_end)
+        q_chunk_id = (q_idx - cond_end) // tokens_chunk
+        kv_chunk_id = (kv_idx - cond_end) // tokens_chunk
+        allow_chunk = q_is_chunk & ((kv_idx < cond_end) | (kv_chunk_id <= q_chunk_id))
+        return allow_sink | allow_cond | allow_chunk
+
+    return _create_flex_block_mask(
+        mask_mod, B=None, H=None, Q_LEN=total, KV_LEN=total, device=device
+    )
+
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 
@@ -43,7 +97,10 @@ from .primitives import (
     WanCrossAttention,
     WanLayerNorm,
     WanRMSNorm,
+    build_rope_cos_sin,
     rope_apply,
+    rope_apply_cos_sin,
+    rope_apply_indexed,
     rope_params,
     sinusoidal_embedding_1d,
 )
@@ -143,15 +200,23 @@ class WanARSelfAttention(nn.Module):
         grid_sizes: torch.Tensor,
         freqs: torch.Tensor,
         key_bias: Optional[torch.Tensor] = None,
+        token_indices: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_attn_mask: Optional[torch.Tensor] = None,
+        precomputed_block_mask: Optional[Any] = None,
     ) -> torch.Tensor:
         """
         Args:
-            x:         (B, L, C)
-            seq_lens:  (B,) valid token count per sample
-            grid_sizes:(B, 3) = (F_patches, H_patches, W_patches)
-            freqs:     RoPE freqs
-            key_bias:  optional (B, L) additive per-key bias (in log-space).
-                       ``log(m)`` for world branch, ``log(1 - m)`` for ego.
+            x:                     (B, L, C) or gathered (B, L_sub, C)
+            seq_lens:              (B,) valid token count per sample
+            grid_sizes:            (B, 3) = (F_patches, H_patches, W_patches)
+            freqs:                 RoPE freqs
+            key_bias:              optional (B, L) additive per-key bias (legacy full-seq mode)
+            token_indices:         optional (B, L_sub) original flat token indices for gathered mode
+            valid_mask:            optional (B, L_sub) bool mask for valid (non-padded) gathered tokens
+            rope_cos_sin:          optional precomputed (cos, sin) tensors to avoid per-layer RoPE rebuilds
+            precomputed_attn_mask: optional precomputed (1|B, 1, S, S) SDPA attention mask
         """
         target_dtype = self.q.weight.dtype
         if x.dtype != target_dtype:
@@ -163,31 +228,58 @@ class WanARSelfAttention(nn.Module):
         k = self.norm_k(self.k(x)).view(b, s, n, d)
         v = self.v(x).view(b, s, n, d)
 
-        q = rope_apply(q, grid_sizes, freqs)
-        k = rope_apply(k, grid_sizes, freqs)
+        if rope_cos_sin is not None:
+            cos, sin = rope_cos_sin
+            q = rope_apply_cos_sin(q, cos, sin)
+            k = rope_apply_cos_sin(k, cos, sin)
+        elif token_indices is not None:
+            q = rope_apply_indexed(q, grid_sizes, freqs, token_indices)
+            k = rope_apply_indexed(k, grid_sizes, freqs, token_indices)
+        else:
+            q = rope_apply(q, grid_sizes, freqs)
+            k = rope_apply(k, grid_sizes, freqs)
         if q.dtype != v.dtype:
             q = q.to(dtype=v.dtype)
             k = k.to(dtype=v.dtype)
-
-        _, h, w = grid_sizes[0].tolist()
-        causal = self._causal_mask(h, w, x.device)
 
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        attn_mask = torch.zeros_like(causal, dtype=q.dtype)
-        attn_mask.masked_fill_(causal == 0, float("-inf"))
-        attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)  # (1, 1, L, L)
+        if precomputed_block_mask is not None and _HAS_FLEX_ATTENTION:
+            out = _run_flex_attention(q, k, v, block_mask=precomputed_block_mask)
+        else:
+            if precomputed_attn_mask is not None:
+                attn_mask = precomputed_attn_mask
+            else:
+                _, h, w = grid_sizes[0].tolist()
+                causal = self._causal_mask(h, w, x.device)
+                if token_indices is not None:
+                    idx = token_indices.clamp(0, causal.size(0) - 1)
+                    sub_causal = causal[idx[:, :, None], idx[:, None, :]]  # (B, L_sub, L_sub)
+                    if valid_mask is not None:
+                        diag = torch.eye(s, device=x.device, dtype=torch.bool).unsqueeze(0)
+                        allow = (sub_causal & valid_mask[:, None, :]) | (diag & (~valid_mask[:, :, None]))
+                    else:
+                        allow = sub_causal
+                    attn_mask = torch.zeros(b, 1, s, s, device=x.device, dtype=q.dtype)
+                    attn_mask.masked_fill_(~allow.unsqueeze(1), float("-inf"))
+                else:
+                    attn_mask = torch.zeros_like(causal, dtype=q.dtype)
+                    attn_mask.masked_fill_(causal == 0, float("-inf"))
+                    attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)  # (1, 1, L, L)
 
-        if key_bias is not None:
-            if key_bias.dtype != q.dtype:
-                key_bias = key_bias.to(dtype=q.dtype)
-            attn_mask = attn_mask + key_bias[:, None, None, :]  # broadcast to (B, 1, L, L)
+                    if key_bias is not None:
+                        if key_bias.dtype != q.dtype:
+                            key_bias = key_bias.to(dtype=q.dtype)
+                        attn_mask = attn_mask + key_bias[:, None, None, :]  # broadcast to (B, 1, L, L)
 
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
         out = out.transpose(1, 2).flatten(2)
-        return self.o(out)
+        out = self.o(out)
+        if valid_mask is not None:
+            out = out * valid_mask.unsqueeze(-1).to(out.dtype)
+        return out
 
 
 class WanARAttentionBlock(nn.Module):
@@ -226,35 +318,37 @@ class WanARAttentionBlock(nn.Module):
 
         self.norm1 = WanLayerNorm(dim, eps)
         self.self_attn = WanARSelfAttention(
-            dim, num_heads, window_size, num_sink_frames, num_cond_frames, num_chunk_frames, num_chunks, qk_norm, eps
+            dim,
+            num_heads,
+            window_size,
+            num_sink_frames,
+            num_cond_frames,
+            num_chunk_frames,
+            num_chunks,
+            qk_norm,
+            eps,
         )
         self.norm3 = (
             WanLayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
         )
-        self.cross_attn = WanCrossAttention(dim, num_heads, (-1, -1), qk_norm, eps)
+        self.cross_attn = WanCrossAttention(
+            dim, num_heads, (-1, -1), qk_norm, eps
+        )
 
         if use_state_conditioning:
-            self.norm_world_state_1 = (
-                WanLayerNorm(dim, eps, elementwise_affine=True) if state_attn_norm else nn.Identity()
+            self.norm_state_1 = (
+                WanLayerNorm(dim, eps, elementwise_affine=True)
+                if state_attn_norm else nn.Identity()
             )
-            self.world_state_cross_attn = WanCrossAttention(dim, num_heads, (-1, -1), qk_norm, eps)
-            self.world_state_ffn = nn.Sequential(
+            self.state_cross_attn = WanCrossAttention(
+                dim, num_heads, (-1, -1), qk_norm, eps
+            )
+            self.state_ffn = nn.Sequential(
                 nn.Linear(dim, ffn_dim),
                 nn.GELU(approximate="tanh"),
                 nn.Linear(ffn_dim, dim),
             )
-            self.norm_world_state_2 = WanLayerNorm(dim, eps)
-
-            self.norm_ego_state_1 = (
-                WanLayerNorm(dim, eps, elementwise_affine=True) if state_attn_norm else nn.Identity()
-            )
-            self.ego_state_cross_attn = WanCrossAttention(dim, num_heads, (-1, -1), qk_norm, eps)
-            self.ego_state_ffn = nn.Sequential(
-                nn.Linear(dim, ffn_dim),
-                nn.GELU(approximate="tanh"),
-                nn.Linear(ffn_dim, dim),
-            )
-            self.norm_ego_state_2 = WanLayerNorm(dim, eps)
+            self.norm_state_2 = WanLayerNorm(dim, eps)
 
         self.norm2 = WanLayerNorm(dim, eps)
         self.ffn = nn.Sequential(
@@ -280,6 +374,13 @@ class WanARAttentionBlock(nn.Module):
         ego_state_lens: Optional[torch.Tensor],
         key_bias: Optional[torch.Tensor] = None,
         query_mask: Optional[torch.Tensor] = None,
+        token_indices: Optional[torch.Tensor] = None,
+        valid_mask: Optional[torch.Tensor] = None,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_attn_mask: Optional[torch.Tensor] = None,
+        precomputed_block_mask: Optional[Any] = None,
+        split_tokens: Optional[int] = None,
+        dual_ctx_routing: Optional[Tuple[bool, bool, int, Optional[torch.Tensor]]] = None,
     ) -> torch.Tensor:
         assert e.dtype == torch.float32
         with torch.amp.autocast("cuda", dtype=torch.float32):
@@ -287,6 +388,8 @@ class WanARAttentionBlock(nn.Module):
         branch_query_mask = None
         if query_mask is not None:
             branch_query_mask = query_mask.to(device=x.device, dtype=x.dtype)
+        elif valid_mask is not None:
+            branch_query_mask = valid_mask.unsqueeze(-1).to(device=x.device, dtype=x.dtype)
 
         y = self.self_attn(
             self.norm1(x).float() * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
@@ -294,6 +397,11 @@ class WanARAttentionBlock(nn.Module):
             grid_sizes,
             freqs,
             key_bias=key_bias,
+            token_indices=token_indices,
+            valid_mask=valid_mask,
+            rope_cos_sin=rope_cos_sin,
+            precomputed_attn_mask=precomputed_attn_mask,
+            precomputed_block_mask=precomputed_block_mask,
         )
         with torch.amp.autocast("cuda", dtype=torch.float32):
             self_attn_update = y * e[2].squeeze(2)
@@ -301,43 +409,91 @@ class WanARAttentionBlock(nn.Module):
                 self_attn_update = self_attn_update * branch_query_mask
             x = x + self_attn_update
 
-        if self.use_state_conditioning and world_state is not None:
-            z = self.world_state_cross_attn(self.norm_world_state_1(x), world_state, world_state_lens)
-            world_state_ffn_out = self.world_state_ffn(self.norm_world_state_2(z))
-            if branch_query_mask is not None:
-                world_state_ffn_out = world_state_ffn_out * branch_query_mask
-        else:
-            world_state_ffn_out = 0.0
-
-        if self.use_state_conditioning and ego_state is not None:
-            z = self.ego_state_cross_attn(self.norm_ego_state_1(x), ego_state, ego_state_lens)
-            ego_state_ffn_out = self.ego_state_ffn(self.norm_ego_state_2(z))
-            if branch_query_mask is not None:
-                ego_state_ffn_out = ego_state_ffn_out * branch_query_mask
-        else:
-            ego_state_ffn_out = 0.0
+        state_ffn_out = 0.0
+        if self.use_state_conditioning:
+            state_parts = [state for state in (world_state, ego_state) if state is not None]
+            if state_parts:
+                joint_state = torch.cat(state_parts, dim=1)
+                if len(state_parts) == 1:
+                    joint_state_lens = world_state_lens if world_state is not None else ego_state_lens
+                else:
+                    joint_state_lens = None
+                z = self.state_cross_attn(
+                    self.norm_state_1(x), joint_state, joint_state_lens
+                )
+                state_ffn_out = self.state_ffn(self.norm_state_2(z))
+                if branch_query_mask is not None:
+                    state_ffn_out = state_ffn_out * branch_query_mask
 
         x_norm = self.norm3(x)
         if isinstance(context, tuple) and len(context) == 2:
             context_prev, context_curr = context
-            h_p = int(grid_sizes[0, 1].item())
-            w_p = int(grid_sizes[0, 2].item())
-            tokens_per_frame = h_p * w_p
-            split_tokens = (self.num_sink_frames + self.num_cond_frames + self.num_chunk_frames) * tokens_per_frame
-            split_tokens = max(1, min(split_tokens, x_norm.size(1) - 1))
-            cross = torch.cat(
-                [
-                    self.cross_attn(x_norm[:, :split_tokens, :], context_prev, context_lens),
-                    self.cross_attn(x_norm[:, split_tokens:, :], context_curr, context_lens),
-                ],
-                dim=1,
-            )
+            if dual_ctx_routing is not None:
+                has_prev, has_curr, k_prev, is_prev = dual_ctx_routing
+                if not has_curr:
+                    cross = self.cross_attn(x_norm, context_prev, context_lens)
+                elif not has_prev:
+                    cross = self.cross_attn(x_norm, context_curr, context_lens)
+                elif x_norm.size(0) == 1:
+                    cross = torch.cat(
+                        [
+                            self.cross_attn(x_norm[:, :k_prev, :], context_prev, context_lens),
+                            self.cross_attn(x_norm[:, k_prev:, :], context_curr, context_lens),
+                        ],
+                        dim=1,
+                    )
+                else:
+                    cross_prev = self.cross_attn(x_norm, context_prev, context_lens)
+                    cross_curr = self.cross_attn(x_norm, context_curr, context_lens)
+                    cross = torch.where(is_prev.unsqueeze(-1), cross_prev, cross_curr)
+            else:
+                if split_tokens is None:
+                    h_p = int(grid_sizes[0, 1].item())
+                    w_p = int(grid_sizes[0, 2].item())
+                    tokens_per_frame = h_p * w_p
+                    split_tokens = (self.num_sink_frames + self.num_cond_frames + self.num_chunk_frames) * tokens_per_frame
+                if token_indices is not None:
+                    is_prev = token_indices < split_tokens
+                    if valid_mask is not None:
+                        active_prev = is_prev & valid_mask
+                        active_curr = (~is_prev) & valid_mask
+                    else:
+                        active_prev = is_prev
+                        active_curr = ~is_prev
+                    has_prev = bool(active_prev.any().item())
+                    has_curr = bool(active_curr.any().item())
+                    if not has_curr:
+                        cross = self.cross_attn(x_norm, context_prev, context_lens)
+                    elif not has_prev:
+                        cross = self.cross_attn(x_norm, context_curr, context_lens)
+                    elif x_norm.size(0) == 1:
+                        k_prev = int(active_prev[0].sum().item())
+                        cross = torch.cat(
+                            [
+                                self.cross_attn(x_norm[:, :k_prev, :], context_prev, context_lens),
+                                self.cross_attn(x_norm[:, k_prev:, :], context_curr, context_lens),
+                            ],
+                            dim=1,
+                        )
+                    else:
+                        cross_prev = self.cross_attn(x_norm, context_prev, context_lens)
+                        cross_curr = self.cross_attn(x_norm, context_curr, context_lens)
+                        cross = torch.where(is_prev.unsqueeze(-1), cross_prev, cross_curr)
+                else:
+                    st = max(1, min(split_tokens, x_norm.size(1) - 1))
+                    cross = torch.cat(
+                        [
+                            self.cross_attn(x_norm[:, :st, :], context_prev, context_lens),
+                            self.cross_attn(x_norm[:, st:, :], context_curr, context_lens),
+                        ],
+                        dim=1,
+                    )
         else:
             cross = self.cross_attn(x_norm, context, context_lens)
         if branch_query_mask is not None:
             cross = cross * branch_query_mask
 
-        x = x + cross + world_state_ffn_out + ego_state_ffn_out
+        x = x + cross + state_ffn_out
 
         y = self.ffn(self.norm2(x).float() * (1 + e[4].squeeze(2)) + e[3].squeeze(2))
         with torch.amp.autocast("cuda", dtype=torch.float32):
@@ -450,7 +606,10 @@ class WanARModel(ModelMixin, ConfigMixin):
             nn.Linear(dim, dim * 6),
         )
 
-        def _make_block(layer_idx: int, with_state: bool = True) -> WanARAttentionBlock:
+        def _make_block(
+            layer_idx: int,
+            with_state: bool = True,
+        ) -> WanARAttentionBlock:
             return WanARAttentionBlock(
                 dim=dim,
                 ffn_dim=ffn_dim,
@@ -512,10 +671,37 @@ class WanARModel(ModelMixin, ConfigMixin):
             ],
             dim=1,
         )
+        self._rope_cos_sin_cache: Dict[Tuple[int, int, int, str, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+        self._causal_bool_cache: Dict[Tuple[int, int, str, int], torch.Tensor] = {}
+        self._causal_attn_mask_cache: Dict[Tuple[int, int, str, int, torch.dtype], torch.Tensor] = {}
+        self._causal_block_mask_cache: Dict[Tuple[int, int, str, int], Any] = {}
 
         self.init_weights()
         if dtype is not None:
             self.to(dtype=dtype)
+
+    def compile_blocks(self, mode: str = "default") -> "WanARModel":
+        """Compile DiT attention blocks with torch.compile for lossless fusion.
+
+        Encoder blocks operate on fixed full-sequence shapes, while routed
+        world/ego decoder blocks use ``dynamic=True`` so per-step Gather length
+        variations do not trigger recompilation.
+        """
+        for i in range(len(self.enc_blocks)):
+            self.enc_blocks[i] = torch.compile(self.enc_blocks[i], mode=mode)
+        if self.use_dual_branch:
+            for i in range(len(self.world_dec_blocks)):
+                self.world_dec_blocks[i] = torch.compile(
+                    self.world_dec_blocks[i], mode=mode, dynamic=True
+                )
+            for i in range(len(self.ego_dec_blocks)):
+                self.ego_dec_blocks[i] = torch.compile(
+                    self.ego_dec_blocks[i], mode=mode, dynamic=True
+                )
+        else:
+            for i in range(len(self.dec_blocks)):
+                self.dec_blocks[i] = torch.compile(self.dec_blocks[i], mode=mode)
+        return self
 
     def init_weights(self):
         for m in self.modules():
@@ -527,27 +713,21 @@ class WanARModel(ModelMixin, ConfigMixin):
         nn.init.xavier_uniform_(self.patch_embedding.weight.flatten(1))
 
         if self.use_dual_branch:
-            dec_blocks_all = list(self.world_dec_blocks) + list(self.ego_dec_blocks)
+            dec_blocks_all = (
+                list(self.world_dec_blocks) + list(self.ego_dec_blocks)
+            )
         else:
             dec_blocks_all = list(self.dec_blocks)
         all_blocks = list(self.enc_blocks) + dec_blocks_all
         for block in all_blocks:
-            if hasattr(block, "world_state_ffn"):
-                nn.init.zeros_(block.world_state_ffn[-1].weight)
-                if block.world_state_ffn[-1].bias is not None:
-                    nn.init.zeros_(block.world_state_ffn[-1].bias)
-            if hasattr(block, "ego_state_ffn"):
-                nn.init.zeros_(block.ego_state_ffn[-1].weight)
-                if block.ego_state_ffn[-1].bias is not None:
-                    nn.init.zeros_(block.ego_state_ffn[-1].bias)
-            if hasattr(block, "world_state_cross_attn"):
-                nn.init.zeros_(block.world_state_cross_attn.o.weight)
-                if block.world_state_cross_attn.o.bias is not None:
-                    nn.init.zeros_(block.world_state_cross_attn.o.bias)
-            if hasattr(block, "ego_state_cross_attn"):
-                nn.init.zeros_(block.ego_state_cross_attn.o.weight)
-                if block.ego_state_cross_attn.o.bias is not None:
-                    nn.init.zeros_(block.ego_state_cross_attn.o.bias)
+            if hasattr(block, "state_ffn"):
+                nn.init.zeros_(block.state_ffn[-1].weight)
+                if block.state_ffn[-1].bias is not None:
+                    nn.init.zeros_(block.state_ffn[-1].bias)
+            if hasattr(block, "state_cross_attn"):
+                nn.init.zeros_(block.state_cross_attn.o.weight)
+                if block.state_cross_attn.o.bias is not None:
+                    nn.init.zeros_(block.state_cross_attn.o.bias)
 
         nn.init.zeros_(self.head.head.weight)
         if self.head.head.bias is not None:
@@ -610,30 +790,19 @@ class WanARModel(ModelMixin, ConfigMixin):
             out = F.max_pool3d(out, kernel_size=(3, 1, 1), stride=1, padding=(1, 0, 0))
         return out
 
-    def _build_key_bias(
+    def _build_routing_masks(
         self,
         soft_mask: torch.Tensor,     # (B, 1, Fp, Hp, Wp)
         seq_len: int,
         seq_lens: torch.Tensor,
         dtype: torch.dtype,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return five tensors used by the two decoder branches.
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return un-dilated hard fusion mask and dilated world/ego routing masks.
 
         Outputs:
-            mask_tokens_strict  (B, L, 1) — un-dilated hard mask, used for
-                                             final world/ego fusion.
-            world_key_bias      (B, L)    — 0 on dilated world region, -inf
-                                             elsewhere.
-            ego_key_bias        (B, L)    — 0 on dilated ego region, -inf
-                                             elsewhere.
-            world_query_mask    (B, L, 1) — 1 on dilated world region, 0
-                                             elsewhere (padding zeroed).
-            ego_query_mask      (B, L, 1) — 1 on dilated ego region, 0
-                                             elsewhere (padding zeroed).
-
-        Dilation uses configured ``routing_dilation`` (spatial) and
-        ``routing_temporal_dilation`` (temporal). Shared prefix frames
-        (sink + cond) are forced valid in both branches.
+            mask_tokens_strict  (B, L, 1) — un-dilated hard mask for final fusion.
+            world_region        (B, L)    — bool mask of tokens routed to World Expert.
+            ego_region          (B, L)    — bool mask of tokens routed to Ego Expert.
         """
         B = soft_mask.shape[0]
         thr = self.routing_threshold
@@ -643,14 +812,6 @@ class WanARModel(ModelMixin, ConfigMixin):
         world_dilated = self._dilate_region(mask_bin)
         ego_dilated = self._dilate_region(inv_mask_bin)
 
-        # Shared prefix frames are unsupervised context shared by both branches:
-        #   - Both branches may read them as keys and update them as queries
-        #     (world_dilated = ego_dilated = 1 on prefix positions), so each
-        #     branch can condition on both the persistent sink and the latest
-        #     local cond frame.
-        #   - Strict mask_bin = 1 on prefix positions forces the hard fusion
-        #     to pick x_world there. Those prefix outputs are not supervised and
-        #     mainly serve as branch-specific context for later tokens.
         shared_patch_frames = (self.num_sink_frames + self.num_cond_frames) // self.patch_size[0]
         if shared_patch_frames > 0:
             mask_bin = mask_bin.clone()
@@ -669,32 +830,75 @@ class WanARModel(ModelMixin, ConfigMixin):
             return m
 
         mask_strict_flat = _flatten_pad(mask_bin)
-        world_flat = _flatten_pad(world_dilated)
-        ego_flat = _flatten_pad(ego_dilated)
-
-        neg_inf = torch.finfo(dtype).min
-        zero_like = torch.zeros_like(world_flat)
-        ninf_like = torch.full_like(world_flat, neg_inf)
-
-        world_key_bias = torch.where(world_flat > 0.5, zero_like, ninf_like).squeeze(-1)
-        ego_key_bias = torch.where(ego_flat > 0.5, zero_like, ninf_like).squeeze(-1)
+        world_region = _flatten_pad(world_dilated).squeeze(-1) > 0.5
+        ego_region = _flatten_pad(ego_dilated).squeeze(-1) > 0.5
 
         if seq_lens is not None:
             key_idx = torch.arange(seq_len, device=soft_mask.device)
-            pad_mask = key_idx[None, :] >= seq_lens.to(soft_mask.device).view(-1, 1)  # (B, L)
-            world_key_bias = world_key_bias.masked_fill(pad_mask, neg_inf)
-            ego_key_bias = ego_key_bias.masked_fill(pad_mask, neg_inf)
-            valid_queries = (~pad_mask).to(world_flat.dtype).unsqueeze(-1)
-            world_flat = world_flat * valid_queries
-            ego_flat = ego_flat * valid_queries
+            valid_mask = key_idx[None, :] < seq_lens.to(soft_mask.device).view(-1, 1)
+            world_region = world_region & valid_mask
+            ego_region = ego_region & valid_mask
 
-        return (
-            mask_strict_flat.to(dtype=dtype),
-            world_key_bias.to(dtype=dtype),
-            ego_key_bias.to(dtype=dtype),
-            world_flat.to(dtype=dtype),
-            ego_flat.to(dtype=dtype),
-        )
+        return mask_strict_flat.to(dtype=dtype), world_region, ego_region
+
+    @staticmethod
+    def _gather_routed_tokens(
+        x: torch.Tensor,
+        e0: torch.Tensor,
+        region_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gather routed tokens per sample and pad to batch-max routed length.
+
+        Args:
+            x:           (B, L, C) full-sequence token features.
+            e0:          (B, L, 6, C) full-sequence timestep modulation.
+            region_mask: (B, L) bool mask of tokens routed to this expert.
+
+        Returns:
+            x_sub:         (B, L_max, C) gathered features (padded slots zeroed).
+            e0_sub:        (B, L_max, 6, C) gathered timestep modulation.
+            token_indices: (B, L_max) long original flat indices (0 on padding).
+            valid_mask:    (B, L_max) bool mask (True on routed tokens, False on padding).
+        """
+        B, _, C = x.shape
+        device = x.device
+        idx_list = [
+            torch.nonzero(region_mask[b], as_tuple=False).squeeze(-1)
+            for b in range(B)
+        ]
+        max_len = max(1, max(int(idx.numel()) for idx in idx_list))
+
+        token_indices = torch.zeros(B, max_len, device=device, dtype=torch.long)
+        valid_mask = torch.zeros(B, max_len, device=device, dtype=torch.bool)
+        for b, idx in enumerate(idx_list):
+            n = int(idx.numel())
+            if n > 0:
+                token_indices[b, :n] = idx
+                valid_mask[b, :n] = True
+
+        x_sub = x.gather(1, token_indices.unsqueeze(-1).expand(-1, -1, C))
+        x_sub = x_sub * valid_mask.unsqueeze(-1).to(x_sub.dtype)
+        e0_sub = e0.gather(1, token_indices[:, :, None, None].expand(-1, -1, e0.size(2), C))
+        return x_sub, e0_sub, token_indices, valid_mask
+
+    @staticmethod
+    def _scatter_routed_tokens(
+        base: torch.Tensor,
+        x_sub: torch.Tensor,
+        token_indices: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Scatter routed expert outputs back to their original full-sequence positions."""
+        B = base.size(0)
+        outputs = []
+        for b in range(B):
+            n = int(valid_mask[b].sum().item())
+            if n > 0:
+                idx = token_indices[b, :n]
+                outputs.append(base[b].index_copy(0, idx, x_sub[b, :n].to(base.dtype)))
+            else:
+                outputs.append(base[b])
+        return torch.stack(outputs, dim=0)
 
     def forward(
         self,
@@ -705,7 +909,6 @@ class WanARModel(ModelMixin, ConfigMixin):
         state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         y: Optional[List[torch.Tensor]] = None,
         return_mask: bool = False,
-        inspect_mode: bool = False,
         return_branches: bool = False,
         gt_mask: Optional[torch.Tensor] = None,
     ):
@@ -778,6 +981,65 @@ class WanARModel(ModelMixin, ConfigMixin):
             world_state = None
             ego_state = None
 
+        Fp, Hp, Wp = [int(v) for v in grid_sizes[0].tolist()]
+        dev_key = (device.type, -1 if device.index is None else device.index)
+        same_grid = (batch_size == 1) or bool((grid_sizes == grid_sizes[0]).all().item())
+        if same_grid:
+            rope_key = (Fp, Hp, Wp, dev_key[0], dev_key[1])
+            rope_cos_sin_full = self._rope_cos_sin_cache.get(rope_key)
+            if rope_cos_sin_full is None or rope_cos_sin_full[0].device != device:
+                rope_cos_sin_full = build_rope_cos_sin(Fp, Hp, Wp, self.freqs)
+                self._rope_cos_sin_cache[rope_key] = rope_cos_sin_full
+        else:
+            rope_cos_sin_full = None
+
+        causal_bool_key = (Hp, Wp, dev_key[0], dev_key[1])
+        causal_bool = self._causal_bool_cache.get(causal_bool_key)
+        if causal_bool is None or causal_bool.device != device:
+            causal_bool = build_causal_mask(
+                num_sink_frames=self.num_sink_frames,
+                num_cond_frames=self.num_cond_frames,
+                num_chunk_frames=self.num_chunk_frames,
+                num_chunks=self.num_chunks,
+                h_patches=Hp,
+                w_patches=Wp,
+                device=device,
+            )
+            self._causal_bool_cache[causal_bool_key] = causal_bool
+
+        full_block_mask = None
+        full_attn_mask = None
+        head_dim = self.dim // self.num_heads
+        if (
+            _HAS_FLEX_ATTENTION
+            and device.type == "cuda"
+            and seq_len == causal_bool.size(0)
+            and head_dim >= 16
+            and (head_dim & (head_dim - 1)) == 0
+        ):
+            full_block_mask = self._causal_block_mask_cache.get(causal_bool_key)
+            if full_block_mask is None:
+                full_block_mask = build_causal_block_mask(
+                    num_sink_frames=self.num_sink_frames,
+                    num_cond_frames=self.num_cond_frames,
+                    num_chunk_frames=self.num_chunk_frames,
+                    num_chunks=self.num_chunks,
+                    h_patches=Hp,
+                    w_patches=Wp,
+                    device=device,
+                )
+                self._causal_block_mask_cache[causal_bool_key] = full_block_mask
+        else:
+            attn_mask_key = (Hp, Wp, dev_key[0], dev_key[1], target_dtype)
+            full_attn_mask = self._causal_attn_mask_cache.get(attn_mask_key)
+            if full_attn_mask is None or full_attn_mask.device != device:
+                full_attn_mask = torch.zeros_like(causal_bool, dtype=target_dtype)
+                full_attn_mask.masked_fill_(causal_bool == 0, float("-inf"))
+                full_attn_mask = full_attn_mask.unsqueeze(0).unsqueeze(0)
+                self._causal_attn_mask_cache[attn_mask_key] = full_attn_mask
+
+        split_tokens = (self.num_sink_frames + self.num_cond_frames + self.num_chunk_frames) * Hp * Wp
+
         enc_kwargs = dict(
             e=e0,
             seq_lens=seq_lens,
@@ -790,6 +1052,10 @@ class WanARModel(ModelMixin, ConfigMixin):
             ego_state=ego_state,
             ego_state_lens=None,
             key_bias=None,
+            rope_cos_sin=rope_cos_sin_full,
+            precomputed_attn_mask=full_attn_mask,
+            precomputed_block_mask=full_block_mask,
+            split_tokens=split_tokens,
         )
         enc_taps: List[torch.Tensor] = []
         tap_set = set(self.mask_pred_layers) if self.use_dual_branch else set()
@@ -811,6 +1077,10 @@ class WanARModel(ModelMixin, ConfigMixin):
                 ego_state=None,
                 ego_state_lens=None,
                 key_bias=None,
+                rope_cos_sin=rope_cos_sin_full,
+                precomputed_attn_mask=full_attn_mask,
+                precomputed_block_mask=full_block_mask,
+                split_tokens=split_tokens,
             )
             for block in self.dec_blocks:
                 x = block(x, **dec_kwargs)
@@ -821,7 +1091,6 @@ class WanARModel(ModelMixin, ConfigMixin):
         order = {idx: pos for pos, idx in enumerate(sorted(self.mask_pred_layers))}
         enc_taps = [enc_taps[order[i]] for i in self.mask_pred_layers]
 
-        Fp, Hp, Wp = [int(v) for v in grid_sizes[0].tolist()]
         mask_logits = self.mask_head(enc_taps, ego_state, Fp, Hp, Wp)
 
         if gt_mask is not None:
@@ -829,101 +1098,88 @@ class WanARModel(ModelMixin, ConfigMixin):
         else:
             fusion_mask = torch.sigmoid(mask_logits)
 
-        # Build per-branch attention key bias and query masks. Detached so
-        # the mask is learned only from explicit mask supervision. key_bias
-        # and query_mask both use the dilated region (symmetric boundary
-        # overlap); mask_tokens stays un-dilated for hard fusion. Shared
-        # prefix frames (sink + cond) are handled inside _build_key_bias
-        # (valid in both branches, fusion still picks world).
-        (
-            mask_tokens,
-            world_key_bias,
-            ego_key_bias,
-            world_query_mask,
-            ego_query_mask,
-        ) = self._build_key_bias(
+        mask_tokens, world_region, ego_region = self._build_routing_masks(
             fusion_mask.detach(), seq_len, seq_lens, dtype=target_dtype
         )
 
         x_shared = x
-        x_world = x_shared.clone()
-        x_ego = x_shared.clone()
 
-        world_kwargs = dict(
-            e=e0,
-            seq_lens=seq_lens,
-            grid_sizes=grid_sizes,
-            freqs=self.freqs,
-            context=context,
-            context_lens=context_lens,
-            world_state=world_state,
-            world_state_lens=None,
-            ego_state=ego_state,
-            ego_state_lens=None,
-            key_bias=world_key_bias,
-            query_mask=world_query_mask,
-        )
-        ego_kwargs = dict(
-            e=e0,
-            seq_lens=seq_lens,
-            grid_sizes=grid_sizes,
-            freqs=self.freqs,
-            context=context,
-            context_lens=context_lens,
-            world_state=world_state,
-            world_state_lens=None,
-            ego_state=ego_state,
-            ego_state_lens=None,
-            key_bias=ego_key_bias,
-            query_mask=ego_query_mask,
-        )
-
-        def _slice_batch(value, active_idx):
-            if value is None:
-                return None
-            if isinstance(value, tuple):
-                return tuple(
-                    v.index_select(0, active_idx.to(v.device)) if torch.is_tensor(v) else v
-                    for v in value
-                )
-            if torch.is_tensor(value):
-                return value.index_select(0, active_idx.to(value.device))
-            return value
-
-        def _run_branch_blocks(
-            x_branch: torch.Tensor,
+        def _run_routed_expert(
             blocks: nn.ModuleList,
-            branch_kwargs: Dict[str, Any],
+            region_mask: torch.Tensor,
+            branch_world_state: Optional[torch.Tensor],
+            branch_ego_state: Optional[torch.Tensor],
         ) -> torch.Tensor:
-            query_mask = branch_kwargs.get("query_mask")
-            if query_mask is None:
-                for block in blocks:
-                    x_branch = block(x_branch, **branch_kwargs)
-                return x_branch
+            x_sub, e0_sub, token_indices, valid_mask = self._gather_routed_tokens(
+                x_shared, e0, region_mask
+            )
+            # Precompute gathered RoPE (cos, sin) once for all 6 expert blocks
+            branch_rope = None
+            if rope_cos_sin_full is not None:
+                cos_full, sin_full = rope_cos_sin_full
+                c_half = cos_full.size(-1)
+                idx_clamped = token_indices.clamp(0, cos_full.size(1) - 1)
+                idx_exp = idx_clamped[:, :, None, None].expand(-1, -1, 1, c_half)
+                cos_sub = cos_full.expand(batch_size, -1, -1, -1).gather(1, idx_exp)
+                sin_sub = sin_full.expand(batch_size, -1, -1, -1).gather(1, idx_exp)
+                branch_rope = (cos_sub, sin_sub)
 
-            active_mask = (query_mask.squeeze(-1) > 0).any(dim=1)
-            if not bool(active_mask.any().item()):
-                return x_branch
-            if bool(active_mask.all().item()):
-                for block in blocks:
-                    x_branch = block(x_branch, **branch_kwargs)
-                return x_branch
+            # Precompute gathered SDPA causal mask once for all 6 expert blocks
+            s_sub = token_indices.size(1)
+            idx_c = token_indices.clamp(0, causal_bool.size(0) - 1)
+            sub_causal = causal_bool[idx_c[:, :, None], idx_c[:, None, :]]
+            diag = torch.eye(s_sub, device=device, dtype=torch.bool).unsqueeze(0)
+            allow = (sub_causal & valid_mask[:, None, :]) | (diag & (~valid_mask[:, :, None]))
+            branch_attn_mask = torch.zeros(batch_size, 1, s_sub, s_sub, device=device, dtype=target_dtype)
+            branch_attn_mask.masked_fill_(~allow.unsqueeze(1), float("-inf"))
 
-            active_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
-            x_active = x_branch.index_select(0, active_idx)
-            active_kwargs = {
-                key: (_slice_batch(value, active_idx) if key != "freqs" else value)
-                for key, value in branch_kwargs.items()
-            }
+            # Precompute dual-context routing metadata once for all 6 expert blocks
+            dual_ctx_routing = None
+            if isinstance(context, tuple) and len(context) == 2:
+                is_prev = token_indices < split_tokens
+                active_prev = is_prev & valid_mask
+                active_curr = (~is_prev) & valid_mask
+                has_prev = bool(active_prev.any().item())
+                has_curr = bool(active_curr.any().item())
+                k_prev = int(active_prev[0].sum().item()) if batch_size == 1 else 0
+                dual_ctx_routing = (has_prev, has_curr, k_prev, is_prev)
+
+            branch_kwargs = dict(
+                e=e0_sub,
+                seq_lens=seq_lens,
+                grid_sizes=grid_sizes,
+                freqs=self.freqs,
+                context=context,
+                context_lens=context_lens,
+                world_state=branch_world_state,
+                world_state_lens=None,
+                ego_state=branch_ego_state,
+                ego_state_lens=None,
+                key_bias=None,
+                query_mask=None,
+                token_indices=token_indices,
+                valid_mask=valid_mask,
+                rope_cos_sin=branch_rope,
+                precomputed_attn_mask=branch_attn_mask,
+                split_tokens=split_tokens,
+                dual_ctx_routing=dual_ctx_routing,
+            )
             for block in blocks:
-                x_active = block(x_active, **active_kwargs)
+                x_sub = block(x_sub, **branch_kwargs)
+            return self._scatter_routed_tokens(x_shared, x_sub, token_indices, valid_mask)
 
-            x_out = x_branch.clone()
-            x_out.index_copy_(0, active_idx, x_active)
-            return x_out
-
-        x_world = _run_branch_blocks(x_world, self.world_dec_blocks, world_kwargs)
-        x_ego = _run_branch_blocks(x_ego, self.ego_dec_blocks, ego_kwargs)
+        x_world = _run_routed_expert(
+            self.world_dec_blocks,
+            world_region,
+            branch_world_state=world_state,
+            branch_ego_state=None,
+        )
+        x_ego = _run_routed_expert(
+            self.ego_dec_blocks,
+            ego_region,
+            branch_world_state=None,
+            branch_ego_state=ego_state,
+        )
 
         x = mask_tokens * x_world + (1.0 - mask_tokens) * x_ego
         x = self.head(x, e)
@@ -936,21 +1192,9 @@ class WanARModel(ModelMixin, ConfigMixin):
                 "ego": self.unpatchify(self.head(x_ego, e), grid_sizes),
             }
 
-        inspect_features: Optional[Dict[str, Any]] = None
-        if inspect_mode:
-            inspect_features = {
-                "enc": x_shared,
-                "enc_taps": enc_taps,
-                "grid_sizes": grid_sizes,
-                "world_state": world_state,
-                "ego_state": ego_state,
-            }
-
         extras = []
         if return_mask:
             extras.append(mask_logits)
-        if inspect_mode:
-            extras.append(inspect_features)
         if return_branches:
             extras.append(branch_outputs)
         return (out, *extras) if extras else out

@@ -111,7 +111,7 @@ def build_wem_model(args: argparse.Namespace) -> torch.nn.Module:
                         candidates.append(f"world_dec_blocks.{dec_idx}.{suffix}")
                         candidates.append(f"ego_dec_blocks.{dec_idx}.{suffix}")
 
-            # Stage-1 single dec_blocks → both stage-2 decoder stacks
+            # Stage-1 single dec_blocks → stage-2 dual experts
             elif block_type == "dec_blocks":
                 candidates.append(f"world_dec_blocks.{idx}.{suffix}")
                 candidates.append(f"ego_dec_blocks.{idx}.{suffix}")
@@ -132,10 +132,11 @@ def build_wem_model(args: argparse.Namespace) -> torch.nn.Module:
             for target_key in expanded_candidates:
                 if target_key not in decoder_state_dict:
                     continue
-                if decoder_state_dict[target_key].shape != value.shape:
+                target_tensor = decoder_state_dict[target_key]
+                if target_tensor.shape != value.shape:
                     print(
                         f"Skipping {key} -> {target_key} due to shape mismatch: "
-                        f"{tuple(value.shape)} vs {tuple(decoder_state_dict[target_key].shape)}"
+                        f"{tuple(value.shape)} vs {tuple(target_tensor.shape)}"
                     )
                     continue
                 normalized_state_dict[target_key] = value
@@ -224,7 +225,18 @@ def build_wem_model(args: argparse.Namespace) -> torch.nn.Module:
     wem_cfg.wan_decoder.use_state_conditioning = True
 
     model = WEMModel(wem_cfg)
-    if args.finetune:
+    if getattr(args, "init_wem_ckpt", None):
+        init_path = args.init_wem_ckpt
+        if os.path.isdir(init_path):
+            init_path = os.path.join(init_path, "model.safetensors")
+        print(f"==================================================")
+        print(f"Loading full WEMModel weights from: {init_path}")
+        print(f"==================================================")
+        raw_sd = load_file(init_path)
+        clean_sd = {k.replace("._orig_mod.", ".").replace("_orig_mod.", ""): v for k, v in raw_sd.items()}
+        missing, unexpected = model.load_state_dict(clean_sd, strict=False)
+        print(f"WEMModel loaded tensors: {len(clean_sd)} | Missing: {len(missing)} | Unexpected: {len(unexpected)}")
+    elif args.finetune:
         if getattr(args, "decoder_ckpt_path", None):
             print(f"==================================================")
             print(f"Skipping official Wan weights. Loading Wan decoder weights directly from: {args.decoder_ckpt_path}")
@@ -281,6 +293,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Overwrites wan_decoder weights with a custom trained checkpoint",
     )
+    parser.add_argument(
+        "--init_wem_ckpt",
+        "--init-wem-ckpt",
+        dest="init_wem_ckpt",
+        type=str,
+        default=None,
+        help="Initialize full WEMModel (world_model + wan_decoder) from a saved Stage-2 checkpoint dir or model.safetensors",
+    )
     parser.add_argument("--finetune", action="store_true")
 
     parser.add_argument("--batch_size", type=int, default=4)
@@ -292,6 +312,20 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Dataset root directory.",
     )
+    parser.add_argument("--data_backend", choices=["filesystem", "tos"], default="filesystem")
+    parser.add_argument("--tos_data_root", default=os.environ.get("TOS_DATA_ROOT", ""))
+    parser.add_argument("--tos_region", default=os.environ.get("TOS_REGION", ""))
+    parser.add_argument("--tos_endpoint", default=os.environ.get("TOS_ENDPOINT", ""))
+    parser.add_argument(
+        "--tos_reader",
+        choices=["direct", "sequential", "ranged"],
+        default="sequential",
+    )
+    parser.add_argument("--tos_buffer_mib", type=int, default=8)
+    parser.add_argument("--tos_ak_env", default="TOS_ACCESS_KEY")
+    parser.add_argument("--tos_sk_env", default="TOS_SECRET_KEY")
+    parser.add_argument("--null_context_path", default="")
+    parser.add_argument("--dataset_manifest_path", default="")
     parser.add_argument(
         "--dataset",
         type=str,
@@ -358,7 +392,20 @@ def parse_args() -> argparse.Namespace:
         default="./outputs",
     )
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--compile", action="store_true", help="Compile DiT blocks with torch.compile for lossless speedup")
+    parser.add_argument(
+        "--resume_from",
+        type=str,
+        default=None,
+        help="Path to a saved step directory (e.g. outputs/.../001905) to resume training from.",
+    )
     parser.add_argument("--num_workers", type=int, default=32)
+    parser.add_argument("--loader_prefetch_factor", type=int, default=2)
+    parser.add_argument(
+        "--persistent_workers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
     parser.add_argument("--use_amp", action="store_true")
     parser.add_argument("--amp_dtype", type=str, choices=["bf16", "fp16"], default="bf16")
     parser.add_argument("--device", type=str, default="cuda")
@@ -402,6 +449,24 @@ def main():
             "--data_root must be specified. "
             "Set it to the path of your dataset directory."
         )
+    if args.data_backend == "tos":
+        if not args.tos_data_root or not args.tos_region:
+            raise ValueError("TOS backend requires --tos_data_root and --tos_region")
+        missing = [
+            name for name in (args.tos_ak_env, args.tos_sk_env)
+            if not os.environ.get(name)
+        ]
+        if missing:
+            raise ValueError(
+                "Missing TOS credential environment variables: " + ", ".join(missing)
+            )
+        try:
+            import tostorchconnector  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "TOS backend requires the pytorch-tos-connector package "
+                "(Python module: tostorchconnector)."
+            ) from exc
     set_seed(args.seed)
 
     if args.num_warmup_steps is None:
@@ -424,6 +489,19 @@ def main():
         model = build_wem_model(args)
     else:
         raise ValueError(f"Unknown stage {args.stage}, only stage 1 or 2 is supported.")
+
+    resume_dir = args.resume_from.rstrip("/") if args.resume_from else None
+    resume_ema_dir = f"{resume_dir}_ema" if resume_dir else None
+    has_resume_ema = bool(
+        resume_ema_dir and os.path.isfile(os.path.join(resume_ema_dir, "model.safetensors"))
+    )
+
+    if resume_dir is not None:
+        # Load EMA weights first (if available) so FSDPShardedEMA snapshots the exact
+        # sharded EMA weights when the trainer is constructed; live training weights
+        # are restored into `model` right after trainer initialization.
+        init_load_dir = resume_ema_dir if has_resume_ema else resume_dir
+        fsdp.load_model_checkpoint(model, init_load_dir)
 
     amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
     fsdp_enabled = args.fsdp
@@ -450,9 +528,37 @@ def main():
             print("All ranks synced, creating dataset...")
 
     dataset_cls = RobotwinDataset if args.dataset == "robotwin" else B1KDataset
-    dataset_extra_kwargs = {}
+    dataset_extra_kwargs = {
+        "data_backend": args.data_backend,
+        "tos_data_root": args.tos_data_root,
+        "tos_region": args.tos_region,
+        "tos_endpoint": args.tos_endpoint,
+        "tos_reader": args.tos_reader,
+        "tos_buffer_mib": args.tos_buffer_mib,
+        "tos_ak_env": args.tos_ak_env,
+        "tos_sk_env": args.tos_sk_env,
+        "null_context_path": args.null_context_path,
+        "manifest_path": args.dataset_manifest_path,
+    }
     if args.dataset == "robotwin" and args.dataset_task_prefix:
         dataset_extra_kwargs["task_prefix"] = args.dataset_task_prefix
+    if args.dataset_manifest_path and distributed.is_distributed():
+        if is_main and not os.path.isfile(args.dataset_manifest_path):
+            print(f"Building dataset manifest once on rank 0: {args.dataset_manifest_path}")
+            if args.stage == 1:
+                dataset_cls(
+                    data_root=args.data_root,
+                    stage1_only=True,
+                    **dataset_extra_kwargs,
+                )
+            else:
+                dataset_cls(
+                    data_root=args.data_root,
+                    use_sink=getattr(wem_cfg.wan_decoder, "num_sink_frames", 0) > 0,
+                    num_sink_frames=getattr(wem_cfg.wan_decoder, "num_sink_frames", 0),
+                    **dataset_extra_kwargs,
+                )
+        distributed.barrier()
 
     if args.stage == 1:
         dataset = dataset_cls(
@@ -506,6 +612,25 @@ def main():
         )
         collate_fn = partial(b1k_collate_fn, stage=2)
 
+    epoch = 0
+    ema_loss_flow: float | None = None
+    if resume_dir is not None:
+        if has_resume_ema:
+            fsdp.load_model_checkpoint(model, resume_dir)
+        resumed = trainer.load_training_state(resume_dir)
+        epoch = int(resumed.get("epoch", 0))
+        ema_loss_flow = resumed.get("ema_loss_flow", None)
+        if is_main:
+            print(
+                f"Resumed training from {resume_dir} at global_step={trainer.global_step}, "
+                f"epoch={epoch}, ema_loss_flow={ema_loss_flow}"
+            )
+
+    if args.compile:
+        model_ref = getattr(model, "_fsdp_wrapped_module", getattr(model, "module", model))
+        decoder_ref = getattr(model_ref, "wan_decoder", model_ref)
+        decoder_ref.compile_blocks()
+
     sampler = None
     if distributed.is_distributed():
         sampler = DistributedSampler(dataset, shuffle=True)
@@ -527,6 +652,8 @@ def main():
         shuffle=sampler is None,
         sampler=sampler,
         num_workers=args.num_workers,
+        prefetch_factor=args.loader_prefetch_factor if args.num_workers > 0 else None,
+        persistent_workers=args.persistent_workers and args.num_workers > 0,
         pin_memory="cuda" in str(device),
         collate_fn=collate_fn,
         drop_last=True,
@@ -534,7 +661,6 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
 
-    epoch = 0
     if is_main and args.use_wandb:
         wandb.init(
             project=args.wandb_project,
@@ -550,8 +676,11 @@ def main():
         print(f"Dataset size: {len(dataset)} samples")
         print("Starting training loop...")
 
+    ema_loss_decay = 0.99
+
     pbar = tqdm(
         total=args.max_steps,
+        initial=trainer.global_step,
         disable=not is_main,
         dynamic_ncols=True,
         mininterval=10.0,
@@ -563,10 +692,17 @@ def main():
             for _, batch in enumerate(dataloader):
                 metrics = trainer.train_one_step(batch)
                 if metrics["did_step"]:
+                    cur_flow_loss = float(metrics.get("loss_flow", metrics["loss"]))
+                    if ema_loss_flow is None:
+                        ema_loss_flow = cur_flow_loss
+                    else:
+                        ema_loss_flow = ema_loss_decay * ema_loss_flow + (1.0 - ema_loss_decay) * cur_flow_loss
+                    metrics["ema_loss_flow"] = ema_loss_flow
                     if is_main:
                         pbar.set_postfix(
                             loss=f"{metrics['loss']:.4f}",
-                            loss_flow=f"{metrics.get('loss_flow', 0.0):.4f}",
+                            loss_flow=f"{cur_flow_loss:.4f}",
+                            ema_loss_flow=f"{ema_loss_flow:.4f}",
                             loss_mask=f"{metrics.get('loss_mask', 0.0):.4f}",
                             grad_norm=f"{metrics['grad_norm']:.4f}",
                             avg_timestep=f"{metrics['avg_timestep']:.2f}",
@@ -574,6 +710,19 @@ def main():
                             refresh=False,
                         )
                         pbar.update(1)
+                        step_msg = (
+                            f"[step {trainer.global_step:06d}/{args.max_steps}] "
+                            f"loss={metrics['loss']:.4f} "
+                            f"loss_flow={cur_flow_loss:.4f} "
+                            f"ema_loss_flow={ema_loss_flow:.4f}"
+                        )
+                        if "loss_mask" in metrics:
+                            step_msg += f" loss_mask={metrics['loss_mask']:.4f}"
+                        step_msg += (
+                            f" grad_norm={metrics['grad_norm']:.4f} "
+                            f"lr={metrics['lr']:.2e}"
+                        )
+                        tqdm.write(step_msg)
                         if args.use_wandb:
                             log: dict[str, float | int] = {"train/step": trainer.global_step}
                             for k, v in metrics.items():
@@ -592,7 +741,11 @@ def main():
                         step_dir = os.path.join(
                             run_dir, f"{trainer.global_step:06d}"
                         )
-                        trainer.save_checkpoint(step_dir)
+                        trainer.save_checkpoint(
+                            step_dir,
+                            epoch=epoch,
+                            ema_loss_flow=ema_loss_flow,
+                        )
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                         if is_main:

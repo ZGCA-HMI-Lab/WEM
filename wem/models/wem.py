@@ -76,7 +76,6 @@ class WEMModel(nn.Module):
         y: Optional[List[torch.Tensor]] = None,
         state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         mode: str = "full",
-        inspect_mode: bool = False,
         return_mask: bool = False,
         return_branches: bool = False,
         gt_mask: Optional[torch.Tensor] = None,
@@ -93,7 +92,6 @@ class WEMModel(nn.Module):
                 state=state,
                 y=y,
                 return_mask=return_mask,
-                inspect_mode=inspect_mode,
                 return_branches=return_branches,
                 gt_mask=gt_mask,
             )
@@ -107,7 +105,6 @@ class WEMModel(nn.Module):
             state=(world_state, ego_state),
             y=y,
             return_mask=return_mask,
-            inspect_mode=inspect_mode,
             return_branches=return_branches,
             gt_mask=gt_mask,
         )

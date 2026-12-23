@@ -23,6 +23,7 @@ class FSDPShardedEMA:
     # Under FSDP with use_orig_params=True, param.data is only a view of the
     # FlatParameter. In-place copy_ must be used to actually modify the
     # underlying storage — Python-level rebinding has no effect.
+    # Keep shadow/backup on CPU to save ~12 GB GPU VRAM per rank on 2-GPU runs.
     def __init__(self, model: torch.nn.Module, target_decay: float = 0.9999):
         self.target_decay = target_decay
         self.decay = target_decay
@@ -31,7 +32,7 @@ class FSDPShardedEMA:
 
         for name, param in model.named_parameters():
             if param.requires_grad:
-                self.shadow[name] = param.data.detach().clone()
+                self.shadow[name] = param.data.detach().cpu().clone()
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module):
@@ -40,11 +41,12 @@ class FSDPShardedEMA:
             if not param.requires_grad or name not in self.shadow:
                 continue
             shadow = self.shadow[name]
-            if shadow.shape != param.data.shape:
+            p_cpu = param.data.detach().cpu()
+            if shadow.shape != p_cpu.shape:
                 # Shard shape changed (rare, e.g. after re-wrap); rebuild shadow.
-                self.shadow[name] = param.data.detach().clone()
+                self.shadow[name] = p_cpu.clone()
                 continue
-            shadow.mul_(self.decay).add_(param.data, alpha=1.0 - self.decay)
+            shadow.mul_(self.decay).add_(p_cpu, alpha=1.0 - self.decay)
 
     @torch.no_grad()
     def swap(self, model: torch.nn.Module):
@@ -55,10 +57,10 @@ class FSDPShardedEMA:
             if shadow.shape != param.data.shape:
                 continue
             if name not in self.backup:
-                self.backup[name] = param.data.detach().clone()
+                self.backup[name] = param.data.detach().cpu().clone()
             else:
-                self.backup[name].copy_(param.data)
-            param.data.copy_(shadow)
+                self.backup[name].copy_(param.data.detach().cpu())
+            param.data.copy_(shadow.to(param.device, non_blocking=True))
 
     @torch.no_grad()
     def restore(self, model: torch.nn.Module):
@@ -68,7 +70,7 @@ class FSDPShardedEMA:
             backup = self.backup[name]
             if backup.shape != param.data.shape:
                 continue
-            param.data.copy_(backup)
+            param.data.copy_(backup.to(param.device, non_blocking=True))
         self.backup.clear()
 
 class BaseTrainer:
@@ -130,13 +132,18 @@ class BaseTrainer:
             torch.backends.cudnn.allow_tf32 = True
 
     def _create_optimizer(self, params, lr, weight_decay):
+        use_fused = (
+            self.use_fused_optimizer
+            and torch.cuda.is_available()
+            and all(p.is_cuda for p in params)
+        )
         return AdamW(
             params,
             lr=lr,
             betas=self.adam_betas,
             eps=self.adam_epsilon,
             weight_decay=weight_decay,
-            fused=self.use_fused_optimizer and torch.cuda.is_available(),
+            fused=use_fused,
         )
 
     def _create_lr_scheduler(self):
@@ -285,9 +292,36 @@ class BaseTrainer:
         patch_t, patch_h, patch_w = patch_size
         return (frame_count // patch_t) * (height // patch_h) * (width // patch_w)
 
-    def save_checkpoint(self, step_dir: str):
+    def save_checkpoint(
+        self,
+        step_dir: str,
+        epoch: int = 0,
+        ema_loss_flow: Optional[float] = None,
+        save_state: bool = True,
+    ):
         os.makedirs(step_dir, exist_ok=True)
         fsdp.save_model_checkpoint(self.model, step_dir=step_dir)
+        if save_state:
+            fsdp.save_training_state(
+                self.model,
+                self.optimizer,
+                self.lr_scheduler,
+                step_dir=step_dir,
+                global_step=self.global_step,
+                epoch=epoch,
+                ema_loss_flow=ema_loss_flow,
+            )
+
+    def load_training_state(self, step_dir: str) -> Dict[str, Any]:
+        state = fsdp.load_training_state(
+            self.model,
+            self.optimizer,
+            self.lr_scheduler,
+            step_dir=step_dir,
+        )
+        self.global_step = int(state.get("global_step", 0))
+        self._accum_step = 0
+        return state
 
 class WanARTrainer(BaseTrainer):
     def __init__(
@@ -356,11 +390,18 @@ class WanARTrainer(BaseTrainer):
         self.target_ema_decay = 0.9
         self.ema_model_weights = FSDPShardedEMA(self.model, target_decay=self.target_ema_decay)
 
-    def save_checkpoint(self, step_dir: str):
-        super().save_checkpoint(step_dir)
+    def save_checkpoint(
+        self,
+        step_dir: str,
+        epoch: int = 0,
+        ema_loss_flow: Optional[float] = None,
+    ):
+        super().save_checkpoint(
+            step_dir, epoch=epoch, ema_loss_flow=ema_loss_flow, save_state=True
+        )
         if hasattr(self, 'ema_model_weights'):
             self.ema_model_weights.swap(self.model)
-            super().save_checkpoint(f"{step_dir}_ema")
+            super().save_checkpoint(f"{step_dir}_ema", save_state=False)
             self.ema_model_weights.restore(self.model)
 
     def train_one_step(self, batch: Dict[str, Any]) -> Dict[str, Any]:
@@ -517,7 +558,7 @@ class WEMTrainer(BaseTrainer):
         action_dropout_prob: float = 0.1,
         world_state_dropout_prob: float = 0.1,
         ego_state_dropout_prob: float = 0.1,
-        mask_loss_weight: float = 0.2,
+        mask_loss_weight: float = 0.3,
         mask_loss_weight_floor_ratio: float = 0.2,
         ego_flow_emphasis: float = 4.0,
     ):
@@ -598,7 +639,12 @@ class WEMTrainer(BaseTrainer):
         if not force and (self.global_step % self._null_embed_sync_interval != 0):
             return
         if fsdp.is_fsdp_model(self.model):
-            with FSDP.summon_full_params(self.model, recurse=True, writeback=False):
+            target_fsdp = (
+                self.model.module.wan_decoder
+                if fsdp.is_fsdp_model(self.model.module.wan_decoder)
+                else self.model
+            )
+            with FSDP.summon_full_params(target_fsdp, recurse=False, writeback=False):
                 self._null_world_state_embed = (
                     self.model.module.wan_decoder.null_world_state_embed.detach().clone()
                 )
@@ -639,12 +685,24 @@ class WEMTrainer(BaseTrainer):
         cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
         return float(floor_weight + (init_weight - floor_weight) * cosine)
 
-    def save_checkpoint(self, step_dir: str):
-        super().save_checkpoint(step_dir)
+    def save_checkpoint(
+        self,
+        step_dir: str,
+        epoch: int = 0,
+        ema_loss_flow: Optional[float] = None,
+    ):
+        super().save_checkpoint(
+            step_dir, epoch=epoch, ema_loss_flow=ema_loss_flow, save_state=True
+        )
         if hasattr(self, 'ema_model_weights'):
             self.ema_model_weights.swap(self.model)
-            super().save_checkpoint(f"{step_dir}_ema")
+            super().save_checkpoint(f"{step_dir}_ema", save_state=False)
             self.ema_model_weights.restore(self.model)
+
+    def load_training_state(self, step_dir: str) -> Dict[str, Any]:
+        state = super().load_training_state(step_dir)
+        self._sync_null_embeds(force=True)
+        return state
 
     def train_wm_step(self, batch: Dict[str, Any]):
         input_ids = batch["input_ids"].to(self.device, non_blocking=True)
@@ -834,7 +892,7 @@ class WEMTrainer(BaseTrainer):
                     mask_curr_broadcast = should_mask_curr.view(B, 1, 1, 1, 1).to(dtype=flow_valid.dtype)
                     flow_valid = flow_valid * ((1.0 - mask_curr_broadcast) + mask_curr_broadcast * temporal_mask)
 
-                loss_flow = ((v_pred - v_target) ** 2 * flow_valid * ego_spatial_w).mean()
+                loss_flow = (((v_pred - v_target) ** 2) * flow_valid * ego_spatial_w).mean()
 
                 mask_valid = torch.ones((B, 1, T, 1, 1), device=self.device, dtype=masks_pred.dtype)
                 mask_valid[:, :, :prefix_frames, :, :] = 0.0
@@ -866,7 +924,7 @@ class WEMTrainer(BaseTrainer):
                 pred_manip = 1.0 - torch.sigmoid(masks_pred)
                 target_manip = 1.0 - gt_mask_target
                 mask_dice_loss = self._masked_dice_loss(pred_manip, target_manip, mask_valid)
-                mask_loss = 0.5 * (mask_bce_loss + mask_dice_loss)
+                mask_loss = mask_bce_loss + mask_dice_loss
 
                 valid_pred = torch.sigmoid(masks_pred)[mask_valid > 0.5]
                 mask_pred_mean = valid_pred.mean().item() if valid_pred.numel() > 0 else 0.0

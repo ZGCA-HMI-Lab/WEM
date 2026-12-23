@@ -18,7 +18,7 @@ from torch.distributed.fsdp.wrap import (
     transformer_auto_wrap_policy,
     size_based_auto_wrap_policy,
 )
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 try:
     from torch.distributed.fsdp.wrap import apply_activation_checkpointing, checkpoint_wrapper
 except Exception:  # pragma: no cover - older torch
@@ -169,6 +169,99 @@ def save_model_checkpoint(model: torch.nn.Module, step_dir: str):
         model_sd = model.state_dict()
 
     if is_main_process():
+        model_sd = {k.replace("._orig_mod.", "."): v for k, v in model_sd.items()}
         save_file(model_sd, os.path.join(step_dir, "model.safetensors"))
 
     barrier()
+
+
+def load_model_checkpoint(model: torch.nn.Module, step_dir: str) -> None:
+    ckpt_file = os.path.join(step_dir, "model.safetensors")
+    if not os.path.isfile(ckpt_file):
+        raise FileNotFoundError(f"Resume checkpoint not found: {ckpt_file}")
+
+    state_dict = load_file(ckpt_file, device="cpu")
+    if is_fsdp_model(model):
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT):
+            missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    else:
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+
+    if is_main_process():
+        print(
+            f"Loaded model weights from {ckpt_file} "
+            f"(missing={len(missing)}, unexpected={len(unexpected)})"
+        )
+    barrier()
+
+
+def save_training_state(
+    model: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    lr_scheduler: Optional[Any],
+    step_dir: str,
+    global_step: int,
+    epoch: int,
+    ema_loss_flow: Optional[float] = None,
+) -> None:
+    os.makedirs(step_dir, exist_ok=True)
+    rank = get_rank()
+
+    if optimizer is not None:
+        if is_fsdp_model(model):
+            with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
+                optim_sd = FSDP.optim_state_dict(model, optimizer)
+            torch.save(optim_sd, os.path.join(step_dir, f"optimizer_rank{rank:02d}.pt"))
+        elif is_main_process():
+            torch.save(optimizer.state_dict(), os.path.join(step_dir, "optimizer_rank00.pt"))
+
+    if is_main_process():
+        trainer_state = {
+            "global_step": int(global_step),
+            "epoch": int(epoch),
+            "ema_loss_flow": ema_loss_flow,
+            "lr_scheduler": lr_scheduler.state_dict() if lr_scheduler is not None else None,
+            "world_size": int(os.environ.get("WORLD_SIZE", "1")),
+        }
+        torch.save(trainer_state, os.path.join(step_dir, "trainer_state.pt"))
+
+    barrier()
+
+
+def load_training_state(
+    model: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer],
+    lr_scheduler: Optional[Any],
+    step_dir: str,
+) -> Dict[str, Any]:
+    rank = get_rank()
+    trainer_state_path = os.path.join(step_dir, "trainer_state.pt")
+    if not os.path.isfile(trainer_state_path):
+        raise FileNotFoundError(
+            f"Resume trainer state not found: {trainer_state_path}. "
+            "Make sure the checkpoint was saved with resume support."
+        )
+
+    trainer_state = torch.load(trainer_state_path, map_location="cpu", weights_only=False)
+
+    if optimizer is not None:
+        optim_path = os.path.join(step_dir, f"optimizer_rank{rank:02d}.pt")
+        if os.path.isfile(optim_path):
+            optim_sd = torch.load(optim_path, map_location="cpu", weights_only=False)
+            if is_fsdp_model(model):
+                with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
+                    loaded_sd = FSDP.optim_state_dict_to_load(model, optimizer, optim_sd)
+                    optimizer.load_state_dict(loaded_sd)
+            else:
+                optimizer.load_state_dict(optim_sd)
+        elif is_main_process():
+            print(f"Warning: optimizer state file not found ({optim_path}); optimizer starts fresh.")
+
+    if lr_scheduler is not None and trainer_state.get("lr_scheduler") is not None:
+        lr_scheduler.load_state_dict(trainer_state["lr_scheduler"])
+        if optimizer is not None and hasattr(lr_scheduler, "get_last_lr"):
+            for pg, lr_val in zip(optimizer.param_groups, lr_scheduler.get_last_lr()):
+                pg["lr"] = lr_val
+
+    barrier()
+    return trainer_state

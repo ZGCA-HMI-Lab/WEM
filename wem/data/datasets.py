@@ -1,11 +1,14 @@
 from typing import Dict, Any, Optional, Tuple
 from pathlib import Path
+import json
+import os
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from wem.utils.masks import resize_soft_mask
 from wem.utils.chat_template import QWEN_CHAT_TOKENS
+from wem.data.tos_store import TOSDataConfig, TOSDataStore
 
 
 class WanARDataset(Dataset):
@@ -46,6 +49,16 @@ class B1KDataset(Dataset):
         num_sink_frames: int = 0,
         latent_spatial_align: str = "none",
         latent_spatial_multiple: int = 1,
+        data_backend: str = "filesystem",
+        tos_data_root: str = "",
+        tos_region: str = "",
+        tos_endpoint: str = "",
+        tos_reader: str = "sequential",
+        tos_buffer_mib: int = 8,
+        tos_ak_env: str = "TOS_ACCESS_KEY",
+        tos_sk_env: str = "TOS_SECRET_KEY",
+        null_context_path: str = "",
+        manifest_path: str = "",
     ):
         self.data_root = Path(data_root)
         self.tokenizer = tokenizer
@@ -60,6 +73,29 @@ class B1KDataset(Dataset):
         self.num_sink_frames = int(max(0, num_sink_frames))
         self.latent_spatial_align = latent_spatial_align
         self.latent_spatial_multiple = int(max(1, latent_spatial_multiple))
+        self.null_context_path = Path(null_context_path) if null_context_path else None
+        self.manifest_path = Path(manifest_path) if manifest_path else None
+        if self.null_context_path is not None and not self.null_context_path.is_file():
+            raise FileNotFoundError(
+                f"Shared null context does not exist: {self.null_context_path}"
+            )
+        if data_backend not in {"filesystem", "tos"}:
+            raise ValueError("data_backend must be filesystem or tos")
+        self.validate_local_files = data_backend == "filesystem"
+        self.data_store = None
+        if data_backend == "tos":
+            self.data_store = TOSDataStore(
+                TOSDataConfig(
+                    local_root=str(self.data_root),
+                    tos_root=tos_data_root,
+                    region=tos_region,
+                    endpoint=tos_endpoint,
+                    reader=tos_reader,
+                    buffer_mib=tos_buffer_mib,
+                    ak_env=tos_ak_env,
+                    sk_env=tos_sk_env,
+                )
+            )
         if self.latent_spatial_align not in ("none", "crop"):
             raise ValueError(
                 f"Unknown latent_spatial_align={self.latent_spatial_align!r}; expected 'none' or 'crop'."
@@ -72,9 +108,85 @@ class B1KDataset(Dataset):
         self.newline_token_id = QWEN_CHAT_TOKENS.newline_token_id
 
         self.samples = []
-        self._index_dataset()
+        if self.manifest_path is not None and self.manifest_path.is_file():
+            self._load_manifest()
+        else:
+            self._index_dataset()
+            if self.manifest_path is not None:
+                self._save_manifest()
         mode = "stage1-only" if self.stage1_only else "full-stage2"
         print(f"{self.__class__.__name__}({mode}): {len(self.samples)} samples from {self.data_root}")
+
+    def _load_torch(self, path: Path):
+        if self.data_store is not None:
+            return self.data_store.load_torch(path)
+        return torch.load(path, map_location="cpu", weights_only=True)
+
+    def _manifest_identity(self) -> Dict[str, Any]:
+        return {
+            "data_root": os.path.abspath(self.data_root),
+            "stage1_only": self.stage1_only,
+            "dataset_class": self.__class__.__name__,
+            "task_prefix": getattr(self, "task_prefix", None),
+            "requires_per_clip_null": self.null_context_path is None,
+            "validate_local_files": self.validate_local_files,
+        }
+
+    def _load_manifest(self) -> None:
+        with self.manifest_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        expected = self._manifest_identity()
+        if payload.get("identity") != expected:
+            raise ValueError(
+                f"Dataset manifest identity mismatch for {self.manifest_path}: "
+                f"expected {expected}, found {payload.get('identity')}"
+            )
+        episodes = list(payload.get("episodes", []))
+        task_episodes = [
+            episode for episode in episodes
+            if len(Path(episode["video_dir"]).parts) > 1
+        ]
+        if task_episodes:
+            skipped = len(episodes) - len(task_episodes)
+            episodes = task_episodes
+            if skipped:
+                print(f"Ignoring {skipped} duplicate legacy top-level episodes; using task-* episodes only.")
+
+        for episode in episodes:
+            video_dir = self.data_root / episode["video_dir"]
+            clip_names = list(episode["clip_names"])
+            for curr_idx in range(len(clip_names)):
+                self.samples.append({
+                    "video_dir": video_dir,
+                    "curr_idx": curr_idx,
+                    "clip_names": clip_names,
+                })
+
+    def _save_manifest(self) -> None:
+        episodes = {}
+        for sample in self.samples:
+            relative = sample["video_dir"].relative_to(self.data_root).as_posix()
+            episodes.setdefault(relative, sample["clip_names"])
+        payload = {
+            "identity": self._manifest_identity(),
+            "episodes": [
+                {"video_dir": video_dir, "clip_names": clip_names}
+                for video_dir, clip_names in episodes.items()
+            ],
+        }
+        self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.manifest_path.with_name(
+            self.manifest_path.name + f".building.{os.getpid()}"
+        )
+        with partial.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"))
+        os.replace(partial, self.manifest_path)
+
+    def _load_npz_array(self, path: Path, key: str) -> np.ndarray:
+        if self.data_store is not None:
+            return self.data_store.load_npz_array(path, key)
+        with np.load(str(path)) as archive:
+            return np.asarray(archive[key])
 
     @staticmethod
     def _normalize_first_frame_latents(first_frame: torch.Tensor, video_dir: Path) -> torch.Tensor:
@@ -91,7 +203,7 @@ class B1KDataset(Dataset):
 
     def _load_first_frame_latents(self, video_dir: Path, num_frames: int) -> torch.Tensor:
         first_frame = self._normalize_first_frame_latents(
-            torch.load(video_dir / "first_frame_latents.pt", map_location="cpu"),
+            self._load_torch(video_dir / "first_frame_latents.pt"),
             video_dir,
         )
         if first_frame.shape[1] != num_frames:
@@ -121,16 +233,24 @@ class B1KDataset(Dataset):
         return mask[:, :target_h, :target_w]
 
     def _collect_episode_dirs(self):
+        direct_episodes = sorted(
+            d for d in self.data_root.iterdir()
+            if d.is_dir() and d.name.startswith("episode_")
+        )
         task_dirs = sorted(d for d in self.data_root.iterdir() if d.is_dir() and d.name.startswith("task-"))
-        collected = []
-        for tdir in task_dirs:
-            collected.extend(d for d in tdir.iterdir() if d.is_dir() and d.name.startswith("episode_"))
-        return sorted(collected)
+        if task_dirs:
+            collected = []
+            for tdir in task_dirs:
+                collected.extend(
+                    d for d in tdir.iterdir() if d.is_dir() and d.name.startswith("episode_")
+                )
+            return sorted(collected)
+        return direct_episodes
 
     def _index_dataset(self):
         for v_dir in self._collect_episode_dirs():
             required_episode_file = "first_frame_latents.pt" if self.stage1_only else "first_frame_embeds.pt"
-            if not (v_dir / required_episode_file).exists():
+            if self.validate_local_files and not (v_dir / required_episode_file).exists():
                 print(f"Skipping {v_dir}: Missing {required_episode_file}")
                 continue
 
@@ -144,14 +264,16 @@ class B1KDataset(Dataset):
 
             stage_tag = "stage1" if self.stage1_only else "stage2"
             required_clip_files = (
-                ["latents.pt", "text_embeds.pt", "text_embeds_null.pt"]
+                ["latents.pt", "text_embeds.pt"]
                 if self.stage1_only
-                else ["latents.pt", "visual_embeds.pt", "text_ids.pt", "text_embeds.pt", "text_embeds_null.pt"]
+                else ["latents.pt", "visual_embeds.pt", "text_ids.pt", "text_embeds.pt"]
             )
+            if self.null_context_path is None:
+                required_clip_files.append("text_embeds_null.pt")
 
             valid_clips = []
             for d in clip_dirs:
-                if all((d / f).exists() for f in required_clip_files):
+                if not self.validate_local_files or all((d / f).exists() for f in required_clip_files):
                     valid_clips.append(d)
                 else:
                     print(f"Skipping clip {d.name} in {v_dir}: Missing required files for {stage_tag}")
@@ -172,7 +294,7 @@ class B1KDataset(Dataset):
 
         curr_clip_path = video_dir / clip_names[curr_idx]
 
-        curr_latents = torch.load(curr_clip_path / "latents.pt", map_location="cpu")
+        curr_latents = self._load_torch(curr_clip_path / "latents.pt")
         if curr_latents.dim() == 5:
             curr_latents = curr_latents.squeeze(0)
         _, T_lat, H_lat_raw, W_lat_raw = curr_latents.shape
@@ -180,7 +302,7 @@ class B1KDataset(Dataset):
         curr_latents = self._crop_latents_to_size(curr_latents, H_lat, W_lat)
 
         if curr_idx < len(clip_names) - 1:
-            next_latents = torch.load(video_dir / clip_names[curr_idx + 1] / "latents.pt", map_location="cpu")
+            next_latents = self._load_torch(video_dir / clip_names[curr_idx + 1] / "latents.pt")
             if next_latents.dim() == 5:
                 next_latents = next_latents.squeeze(0)
             next_latents = self._crop_latents_to_size(next_latents, H_lat, W_lat)
@@ -191,7 +313,7 @@ class B1KDataset(Dataset):
             cond_latents = self._load_first_frame_latents(video_dir, num_frames=1)
             cond_latents = self._crop_latents_to_size(cond_latents, H_lat, W_lat)
         else:
-            latents_prev = torch.load(video_dir / clip_names[curr_idx - 1] / "latents.pt", map_location="cpu")
+            latents_prev = self._load_torch(video_dir / clip_names[curr_idx - 1] / "latents.pt")
             if latents_prev.dim() == 5:
                 latents_prev = latents_prev.squeeze(0)
             latents_prev = self._crop_latents_to_size(latents_prev, H_lat, W_lat)
@@ -205,9 +327,23 @@ class B1KDataset(Dataset):
             target_latents = torch.cat([cond_latents, curr_latents, next_latents], dim=1)
 
         def _load_mask(clip_path):
-            mask_file = clip_path / "mask.npz"
-            if mask_file.exists():
-                raw = np.load(str(mask_file))["mask"].astype(np.float32)
+            # Prepared HTEWorld data stores this file as mask.npz, while the
+            # original B1K tree (including the TOS source) uses
+            # camera_motion_mask.npz. Both contain key="mask" with 1=world
+            # and 0=ego.
+            mask_file = next(
+                (
+                    candidate
+                    for candidate in (
+                        clip_path / "mask.npz",
+                        clip_path / "camera_motion_mask.npz",
+                    )
+                    if candidate.is_file()
+                ),
+                None,
+            )
+            if mask_file is not None:
+                raw = self._load_npz_array(mask_file, "mask").astype(np.float32)
                 world_mask = torch.from_numpy(raw)
                 world_mask = resize_soft_mask(world_mask, (T_lat, H_lat_raw, W_lat_raw))
                 return self._crop_mask_to_size(world_mask, H_lat, W_lat)
@@ -222,16 +358,20 @@ class B1KDataset(Dataset):
         else:
             world_mask = torch.cat([cond_mask, curr_mask, next_mask], dim=0)
 
-        curr_context = torch.load(curr_clip_path / "text_embeds.pt", map_location="cpu")
+        curr_context = self._load_torch(curr_clip_path / "text_embeds.pt")
         if curr_context.dim() == 3:
             curr_context = curr_context.squeeze(0)
 
-        null_context = torch.load(curr_clip_path / "text_embeds_null.pt", map_location="cpu")
+        clip_null_path = curr_clip_path / "text_embeds_null.pt"
+        if clip_null_path.is_file():
+            null_context = self._load_torch(clip_null_path)
+        else:
+            null_context = torch.load(self.null_context_path, map_location="cpu", weights_only=True)
         if null_context.dim() == 3:
             null_context = null_context.squeeze(0)
 
         if curr_idx < len(clip_names) - 1:
-            next_context = torch.load(video_dir / clip_names[curr_idx + 1] / "text_embeds.pt", map_location="cpu")
+            next_context = self._load_torch(video_dir / clip_names[curr_idx + 1] / "text_embeds.pt")
             if next_context.dim() == 3:
                 next_context = next_context.squeeze(0)
         else:
@@ -248,11 +388,11 @@ class B1KDataset(Dataset):
                 "is_last": curr_idx == len(clip_names) - 1,
             }
 
-        curr_text_ids = torch.load(curr_clip_path / "text_ids.pt", map_location="cpu")
+        curr_text_ids = self._load_torch(curr_clip_path / "text_ids.pt")
         if curr_text_ids.dim() == 2:
             curr_text_ids = curr_text_ids.squeeze(0)
 
-        ff_embeds = torch.load(video_dir / "first_frame_embeds.pt", map_location="cpu")
+        ff_embeds = self._load_torch(video_dir / "first_frame_embeds.pt")
         if ff_embeds.dim() == 3:
             ff_embeds = ff_embeds.squeeze(0)
 
@@ -277,10 +417,10 @@ class B1KDataset(Dataset):
 
         for i in range(start_idx, curr_idx):
             c_path = video_dir / clip_names[i]
-            c_text = torch.load(c_path / "text_ids.pt", map_location="cpu")
+            c_text = self._load_torch(c_path / "text_ids.pt")
             if c_text.dim() == 2:
                 c_text = c_text.squeeze(0)
-            c_vis = torch.load(c_path / "visual_embeds.pt", map_location="cpu")
+            c_vis = self._load_torch(c_path / "visual_embeds.pt")
             if c_vis.dim() == 3:
                 c_vis = c_vis.squeeze(0)
 

@@ -12,16 +12,17 @@ outputs/
 results/
 checkpoints/
 wandb/
+cache/
 logs/
+tmp/
+exp_down_stream/
 hf_upload_wem/
 logs.txt
 
-# Local experiment shell wrappers
-scripts/generate.sh
-scripts/run_b1k.sh
-scripts/train_.sh
-scripts/train_b1k.sh
-scripts/train_robotwin.sh
+# Local experiment shell wrappers & internal scripts
+scripts/*
+!scripts/eval_hteworld.sh
+eval/eval_mask_iou.py
 
 # Large generated artifacts and model files
 *.mp4
@@ -48,5 +49,3 @@ Thumbs.db
 *.log
 *.out
 *.err
-
-hf_upload_wem/

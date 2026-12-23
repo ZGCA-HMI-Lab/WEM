@@ -36,8 +36,6 @@ wem_cfg.wan_decoder.ffn_dim = wem_cfg.ffn_dim
 wem_cfg.wan_decoder.freq_dim = wem_cfg.freq_dim
 wem_cfg.wan_decoder.text_dim = 4096
 wem_cfg.wan_decoder.state_dim = 2048
-wem_cfg.wan_decoder.trd_align_dim = 768
-wem_cfg.wan_decoder.trd_projector_dim = 2048
 wem_cfg.wan_decoder.out_dim = 48
 wem_cfg.wan_decoder.num_heads = wem_cfg.num_heads
 wem_cfg.wan_decoder.num_layers = wem_cfg.num_layers
@@ -46,7 +44,7 @@ wem_cfg.wan_decoder.enc_layers = 24
 wem_cfg.wan_decoder.mask_pred_layers = [5, 9, 13, 17, 21, 23]
 wem_cfg.wan_decoder.mask_fusion_channels = 384
 wem_cfg.wan_decoder.mask_num_heads = 12
-wem_cfg.wan_decoder.routing_threshold = 0.6
+wem_cfg.wan_decoder.routing_threshold = 0.5
 # Spatial / temporal dilation (in rings) applied to both world and ego
 # branch regions so each branch's key set and query set span a thin overlap
 # zone around the predicted boundary. Final fusion still uses the un-dilated

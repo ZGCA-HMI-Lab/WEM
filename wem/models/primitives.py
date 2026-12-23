@@ -60,6 +60,79 @@ def rope_apply(x: torch.Tensor, grid_sizes: torch.Tensor, freqs: torch.Tensor) -
     return torch.stack(output).float()
 
 
+@torch.amp.autocast("cuda", enabled=False)
+def rope_apply_indexed(
+    x: torch.Tensor,
+    grid_sizes: torch.Tensor,
+    freqs: torch.Tensor,
+    token_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Apply 3D RoPE to a gathered subset of tokens using their original flat indices."""
+    n, c = x.size(2), x.size(3) // 2
+    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+
+    output = []
+    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
+        seq_len = f * h * w
+        freqs_i = torch.cat(
+            [
+                freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+                freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+            ],
+            dim=-1,
+        ).reshape(seq_len, 1, -1)
+        idx = token_indices[i].clamp(0, seq_len - 1)
+        freqs_sub = freqs_i.index_select(0, idx)
+        x_i = torch.view_as_complex(
+            x[i].to(torch.float64).reshape(x.size(1), n, -1, 2)
+        )
+        x_i = torch.view_as_real(x_i * freqs_sub).flatten(2)
+        output.append(x_i)
+    return torch.stack(output).float()
+
+
+@torch.amp.autocast("cuda", enabled=False)
+def build_rope_cos_sin(
+    f: int,
+    h: int,
+    w: int,
+    freqs: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build (cos, sin) tensors of shape (1, f*h*w, 1, head_dim // 2) in float32."""
+    c = freqs.size(1)
+    f_split = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    freqs_3d = torch.cat(
+        [
+            f_split[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+            f_split[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            f_split[2][:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ],
+        dim=-1,
+    ).reshape(1, f * h * w, 1, -1)
+    return freqs_3d.real.float().contiguous(), freqs_3d.imag.float().contiguous()
+
+
+@torch.amp.autocast("cuda", enabled=False)
+def rope_apply_cos_sin(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Apply precomputed (cos, sin) RoPE to x of shape (B, S, N, D)."""
+    x_f = x.float()
+    seq_len = cos.size(1)
+    if seq_len < x_f.size(1):
+        x_rot = x_f[:, :seq_len]
+        x0 = x_rot[..., 0::2]
+        x1 = x_rot[..., 1::2]
+        out_rot = torch.stack([x0 * cos - x1 * sin, x0 * sin + x1 * cos], dim=-1).flatten(-2)
+        return torch.cat([out_rot, x_f[:, seq_len:]], dim=1)
+    x0 = x_f[..., 0::2]
+    x1 = x_f[..., 1::2]
+    return torch.stack([x0 * cos - x1 * sin, x0 * sin + x1 * cos], dim=-1).flatten(-2)
+
+
 class WanRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
@@ -67,10 +140,12 @@ class WanRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self._norm(x.float()).type_as(x) * self.weight
-
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return F.rms_norm(
+            x.float(),
+            (x.size(-1),),
+            self.weight.float(),
+            self.eps,
+        ).type_as(x)
 
 
 class WanLayerNorm(nn.LayerNorm):
@@ -98,6 +173,7 @@ class WanCrossAttention(nn.Module):
     ):
         super().__init__()
         assert dim % num_heads == 0
+        self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
 

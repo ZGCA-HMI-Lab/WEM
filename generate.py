@@ -24,13 +24,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", default="results")
 
     parser.add_argument("--num_chunks", type=int, default=None)
-    parser.add_argument("--num_steps", type=int, default=50)
+    parser.add_argument("--num_steps", type=int, default=35)
     parser.add_argument("--guidance_scale", type=float, default=5.0)
     parser.add_argument("--state_guidance_scale", type=float, default=2.5)
     parser.add_argument("--ego_guidance_scale", type=float, default=1.5)
     parser.add_argument("--fps", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--compile", action="store_true", help="Compile DiT blocks with torch.compile for lossless speedup")
 
     args = parser.parse_args()
 
@@ -42,17 +43,14 @@ def parse_args() -> argparse.Namespace:
 
 def init_distributed() -> tuple[int, int]:
     import torch
-    import torch.distributed as dist
 
-    if "RANK" not in os.environ:
-        return 0, 1
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
     num_cuda_devices = torch.cuda.device_count()
     if num_cuda_devices == 0:
         raise RuntimeError("CUDA GPU is required for generation.")
     torch.cuda.set_device(rank % num_cuda_devices)
-    return rank, dist.get_world_size()
+    return rank, world_size
 
 
 def apply_config_overrides(args: argparse.Namespace):
@@ -156,8 +154,10 @@ def main() -> None:
         config=wem_cfg,
         checkpoint_dir=args.ckpt_dir,
         device_id=device_id,
-        rank=rank,
+        rank=0,
     )
+    if args.compile:
+        generator.model.wan_decoder.compile_blocks()
 
     if args.batch or args.benchmark_root:
         if args.benchmark_root:
@@ -165,7 +165,13 @@ def main() -> None:
         else:
             tasks: list = json.loads(Path(args.batch).read_text())
         output_dir = Path(args.output_dir)
-        local_tasks = list(tasks)[rank::world_size]
+        # Sort by instruction count descending so round-robin sharding balances GPU load
+        sorted_tasks = sorted(
+            tasks,
+            key=lambda item: len(item.get("instructions", [])),
+            reverse=True,
+        )
+        local_tasks = list(sorted_tasks)[rank::world_size]
 
         for task in local_tasks:
             image = Image.open(task["image"]).convert("RGB")

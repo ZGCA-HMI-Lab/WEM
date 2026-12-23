@@ -15,6 +15,8 @@
 [![HuggingFace Model](https://img.shields.io/badge/🤗-Model-yellow)](https://huggingface.co/Zoorao/WEM)
 [![HuggingFace Dataset](https://img.shields.io/badge/🤗-Dataset-yellow)](https://huggingface.co/datasets/Zoorao/HTEWorld)
 
+> 🎉 **News**: Our paper has been accepted to **ICLR 2027**! 
+
 ---
 
 ![Teaser](assets/teaser.png)
@@ -31,7 +33,7 @@ In this paper, we propose to decompose an embodied video into the world and the 
 Specifically, we define the world as the background and currently unmanipulated objects, and the ego as the robot and currently manipulated objects.
 Based on this definition, we develop the World-Ego Model (WEM), which combines a vision-language state predictor using role-conditioned attention (RCA) and asymmetric query budgets with 
 a semantic-routed mixture-of-experts (SR-MoE) diffusion generator.
-To enable rigorous evaluation, we further construct HTEWorld, a dataset and benchmark for long-horizon embodied video generation with hybrid navigation-manipulation tasks, providing 125K training video clips comprising over 4.5M frames with fine-grained instructions, together with 300 multi-turn evaluation trajectories covering over 2K instructions.
+To enable rigorous evaluation, we further construct HTEWorld, a dataset and benchmark for long-horizon embodied video generation with hybrid navigation-manipulation tasks, providing 122K training video clips comprising over 4.5M frames with fine-grained instructions, together with 300 multi-turn evaluation trajectories covering over 2K instructions.
 Extensive experiments show that WEM achieves state-of-the-art performance on HTEWorld while remaining competitive on existing manipulation-oriented evaluations.
 
 ---
@@ -166,11 +168,11 @@ python tools/precompute_text_ids.py \
 
 ## 🏗️ Training
 
-Training follows two stages. Stage 1 pre-trains the video decoder; Stage 2 adds the world model and trains the full WEM.
+Training follows two stages. Stage 1 pre-trains the video generator; Stage 2 adds the world model and trains the full WEM.
 
 This repository recommends launching training directly with `train.py`. The shell scripts under `scripts/` are only legacy wrappers and may hide important arguments.
 
-**Stage 1 — decoder pre-training:**
+**Stage 1 — generator pre-training:**
 
 ```bash
 torchrun --standalone --nnodes=1 --nproc_per_node=<NUM_GPUS> train.py \

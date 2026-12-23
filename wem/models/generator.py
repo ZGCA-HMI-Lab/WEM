@@ -184,7 +184,7 @@ class WanARGenerator:
         img,
         max_area: int = 480 * 480,
         window_size: int = 21,
-        sampling_steps: int = 50,
+        sampling_steps: int = 35,
         guide_scale: float = 5.0,
         n_prompt: str = "",
         seed: int = -1,
@@ -439,13 +439,16 @@ class WEMGenerator:
         if cache is not None and cache_key in cache:
             return cache[cache_key]
 
-        visual_dtype = self.model.world_model.backbone.visual.dtype
+        visual_tower = getattr(self.model.world_model.backbone, "visual", None)
+        if visual_tower is None:
+            visual_tower = self.model.world_model.backbone.model.visual
+        visual_dtype = visual_tower.dtype
         if is_image:
             inputs = self.processor.image_processor(images=[visual], return_tensors="pt")
             pvals = inputs.pixel_values.to(self.device, dtype=visual_dtype)
             gthw = inputs.image_grid_thw.to(self.device) if hasattr(inputs, "image_grid_thw") else None
             with torch.no_grad():
-                emb = self.model.world_model.backbone.visual(pvals, grid_thw=gthw)
+                emb = visual_tower(pvals, grid_thw=gthw)
         else:
             if visual.ndim == 4 and visual.shape[0] == 3:
                 visual = visual.permute(1, 0, 2, 3)
@@ -463,9 +466,11 @@ class WEMGenerator:
             vpvals = vpvals.to(self.device, dtype=visual_dtype)
             vgthw = inputs.video_grid_thw.to(self.device) if "video_grid_thw" in inputs else None
             with torch.no_grad():
-                emb = self.model.world_model.backbone.visual(vpvals, grid_thw=vgthw)
+                emb = visual_tower(vpvals, grid_thw=vgthw)
 
-        if isinstance(emb, tuple):
+        if hasattr(emb, "pooler_output") and emb.pooler_output is not None:
+            emb = emb.pooler_output
+        elif isinstance(emb, tuple):
             emb = emb[0]
         if emb.dim() == 3:
             emb = emb.squeeze(0)
@@ -572,7 +577,7 @@ class WEMGenerator:
         img,
         max_area: int = 480 * 480,
         window_size: int = 21,
-        sampling_steps: int = 50,
+        sampling_steps: int = 35,
         action_guide_scale: Optional[float] = None,
         state_guide_scale: Optional[float] = None,
         ego_state_guide_scale: Optional[float] = None,
